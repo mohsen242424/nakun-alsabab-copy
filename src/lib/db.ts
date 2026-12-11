@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomBytes, scryptSync } from 'node:crypto';
+import { createHash, randomBytes, scryptSync } from 'node:crypto';
 import { getStore } from '@netlify/blobs';
 import {
   DEFAULT_BASE_COMPLETED_IHSANS,
@@ -77,12 +77,24 @@ const BLOB_KEY = 'db-state-v1';
 const globalForStore = globalThis as unknown as {
   __nakunMemState?: StoreState;
   __nakunLocalQueue?: Promise<unknown>;
+  __nakunActiveBackend?: 'netlify-blobs' | 'local-file' | 'tmp-file' | 'memory';
+  __nakunLastBlobsError?: string | null;
 };
 
 function hashPasswordRaw(password: string): string {
   const salt = randomBytes(16).toString('hex');
   const derived = scryptSync(password, salt, 64).toString('hex');
   return `${salt}:${derived}`;
+}
+
+function getDefaultSessionSecret(): string {
+  if (process.env.SESSION_SECRET?.trim()) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  const seedMaterial = `nakun-session:${process.env.SITE_ID || 'local'}:${
+    process.env.ADMIN_PASSWORD?.trim() || 'nakun2026'
+  }`;
+  return createHash('sha256').update(seedMaterial).digest('hex');
 }
 
 function getNextSaturdayIso(): string {
@@ -108,7 +120,7 @@ function createInitialState(): StoreState {
       base_completed_ihsans: String(DEFAULT_BASE_COMPLETED_IHSANS),
       inquiry_phone: DEFAULT_INQUIRY_PHONE,
       whatsapp_acceptance_template: DEFAULT_WHATSAPP_TEMPLATE,
-      session_secret: randomBytes(32).toString('hex'),
+      session_secret: getDefaultSessionSecret(),
       admin_password_hash: hashPasswordRaw(initialPassword),
     },
     ihsans: [
@@ -183,7 +195,7 @@ function ensureStateDefaults(state: StoreState): StoreState {
     cloned.settings.whatsapp_acceptance_template = DEFAULT_WHATSAPP_TEMPLATE;
   }
   if (!cloned.settings.session_secret) {
-    cloned.settings.session_secret = randomBytes(32).toString('hex');
+    cloned.settings.session_secret = getDefaultSessionSecret();
   }
   if (!cloned.settings.admin_password_hash) {
     const initialPassword = process.env.ADMIN_PASSWORD?.trim() || 'nakun2026';
@@ -192,67 +204,104 @@ function ensureStateDefaults(state: StoreState): StoreState {
   return cloned;
 }
 
-function shouldUseNetlifyBlobs(): boolean {
-  return (
-    process.env.NETLIFY === 'true' ||
-    Boolean(process.env.NETLIFY_BLOBS_CONTEXT) ||
-    Boolean(process.env.SITE_ID)
-  );
+function hasNetlifyBlobsContext(): boolean {
+  const g = globalThis as unknown as { netlifyBlobsContext?: unknown };
+  return Boolean(g.netlifyBlobsContext || process.env.NETLIFY_BLOBS_CONTEXT);
 }
 
-function getNetlifyBlobStore() {
-  return getStore({
-    name: BLOB_STORE_NAME,
-    consistency: 'strong',
-  });
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`Timeout after ${ms}ms (${label})`));
+        }, ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
-function getLocalFileCandidates(): string[] {
+const fastFetch: typeof fetch = (input, init) => {
+  const timeoutSignal = AbortSignal.timeout(2200);
+  const signal =
+    init?.signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([init.signal, timeoutSignal])
+      : timeoutSignal;
+  return fetch(input, { ...init, signal });
+};
+
+function getLocalFileCandidates(): Array<{
+  path: string;
+  kind: 'local-file' | 'tmp-file';
+}> {
   return [
-    path.join(process.cwd(), 'data', 'nakun-alsabab.json'),
-    path.join(os.tmpdir(), 'nakun-alsabab.json'),
+    {
+      path: path.join(process.cwd(), 'data', 'nakun-alsabab.json'),
+      kind: 'local-file',
+    },
+    {
+      path: path.join(os.tmpdir(), 'nakun-alsabab.json'),
+      kind: 'tmp-file',
+    },
   ];
 }
 
-function readLocalFileState(): { state: StoreState; filePath: string | null } {
-  for (const filePath of getLocalFileCandidates()) {
+function getOrCreateSeededMemoryState(): StoreState {
+  if (!globalForStore.__nakunMemState) {
+    globalForStore.__nakunMemState = createInitialState();
+  }
+  return ensureStateDefaults(globalForStore.__nakunMemState);
+}
+
+function readLocalFileState(): StoreState {
+  for (const candidate of getLocalFileCandidates()) {
     try {
-      if (fs.existsSync(filePath)) {
-        const raw = fs.readFileSync(filePath, 'utf8');
+      if (fs.existsSync(candidate.path)) {
+        const raw = fs.readFileSync(candidate.path, 'utf8');
         const parsed = JSON.parse(raw) as StoreState;
-        return { state: ensureStateDefaults(parsed), filePath };
+        const normalized = ensureStateDefaults(parsed);
+        globalForStore.__nakunMemState = normalized;
+        globalForStore.__nakunActiveBackend = candidate.kind;
+        return normalized;
       }
     } catch {
       // try next path
     }
   }
 
-  const seeded = globalForStore.__nakunMemState
-    ? ensureStateDefaults(globalForStore.__nakunMemState)
-    : createInitialState();
-
-  const savedPath = writeLocalFileState(seeded);
-  globalForStore.__nakunMemState = seeded;
-  return { state: seeded, filePath: savedPath };
+  const seeded = getOrCreateSeededMemoryState();
+  writeLocalFileState(seeded);
+  return seeded;
 }
 
-function writeLocalFileState(state: StoreState): string | null {
+function writeLocalFileState(state: StoreState): void {
   globalForStore.__nakunMemState = state;
   const serialized = JSON.stringify(state, null, 2);
 
-  for (const filePath of getLocalFileCandidates()) {
+  for (const candidate of getLocalFileCandidates()) {
     try {
-      const dir = path.dirname(filePath);
+      const dir = path.dirname(candidate.path);
       fs.mkdirSync(dir, { recursive: true });
-      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      const tmpPath = `${candidate.path}.${process.pid}.${Date.now()}.tmp`;
       fs.writeFileSync(tmpPath, serialized, 'utf8');
-      fs.renameSync(tmpPath, filePath);
-      return filePath;
+      fs.renameSync(tmpPath, candidate.path);
+      globalForStore.__nakunActiveBackend = candidate.kind;
+      return;
     } catch {
-      // try next writable location (e.g., os.tmpdir on read-only serverless FS)
+      // try next writable location
     }
   }
-  return null;
+  globalForStore.__nakunActiveBackend = 'memory';
 }
 
 async function runWithLocalMutex<T>(fn: () => Promise<T> | T): Promise<T> {
@@ -271,45 +320,78 @@ async function runWithLocalMutex<T>(fn: () => Promise<T> | T): Promise<T> {
 }
 
 async function readState(): Promise<StoreState> {
-  if (shouldUseNetlifyBlobs()) {
+  if (hasNetlifyBlobsContext()) {
     try {
-      const store = getNetlifyBlobStore();
-      const entry = await store.getWithMetadata(BLOB_KEY, { type: 'json' });
-      if (entry?.data) {
-        return ensureStateDefaults(entry.data as StoreState);
+      const store = getStore({
+        name: BLOB_STORE_NAME,
+        fetch: fastFetch,
+      });
+      const data = await withTimeout(
+        store.get(BLOB_KEY, { type: 'json' }),
+        3500,
+        'blobs-read'
+      );
+      globalForStore.__nakunActiveBackend = 'netlify-blobs';
+      globalForStore.__nakunLastBlobsError = null;
+      if (data) {
+        const normalized = ensureStateDefaults(data as StoreState);
+        globalForStore.__nakunMemState = normalized;
+        return normalized;
       }
-
-      const seeded = createInitialState();
-      try {
-        await store.setJSON(BLOB_KEY, seeded, { onlyIfNew: true });
-        return seeded;
-      } catch {
-        const retryEntry = await store.getWithMetadata(BLOB_KEY, {
-          type: 'json',
-        });
-        if (retryEntry?.data) {
-          return ensureStateDefaults(retryEntry.data as StoreState);
-        }
-      }
-      return seeded;
-    } catch {
-      // Fall through cleanly if Blobs environment isn't active (e.g., during static build)
+      // Do not block GET / with a write if Blobs is empty; return deterministic initial state
+      return getOrCreateSeededMemoryState();
+    } catch (err) {
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      globalForStore.__nakunLastBlobsError = msg;
+      console.warn('[nakun-db] Netlify Blobs read fallback:', msg);
     }
   }
 
-  return runWithLocalMutex(() => readLocalFileState().state);
+  return runWithLocalMutex(() => readLocalFileState());
 }
 
 async function mutateState<T>(
   mutator: (state: StoreState) => { result: T; persist?: boolean }
 ): Promise<T> {
-  if (shouldUseNetlifyBlobs()) {
+  if (hasNetlifyBlobsContext()) {
     try {
-      const store = getNetlifyBlobStore();
-      const maxAttempts = 6;
+      let store;
+      try {
+        store = getStore({
+          name: BLOB_STORE_NAME,
+          consistency: 'strong',
+          fetch: fastFetch,
+        });
+      } catch {
+        store = getStore({
+          name: BLOB_STORE_NAME,
+          fetch: fastFetch,
+        });
+      }
 
+      const maxAttempts = 3;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const entry = await store.getWithMetadata(BLOB_KEY, { type: 'json' });
+        let entry: { data: unknown; etag?: string } | null = null;
+        try {
+          entry = await withTimeout(
+            store.getWithMetadata(BLOB_KEY, { type: 'json' }),
+            3500,
+            'blobs-mutate-read'
+          );
+        } catch (err) {
+          const errName = err instanceof Error ? err.name : '';
+          if (errName === 'BlobsConsistencyError') {
+            store = getStore({ name: BLOB_STORE_NAME, fetch: fastFetch });
+            entry = await withTimeout(
+              store.getWithMetadata(BLOB_KEY, { type: 'json' }),
+              3500,
+              'blobs-mutate-read-eventual'
+            );
+          } else {
+            throw err;
+          }
+        }
+
         const hadExisting = Boolean(entry?.data);
         const current = hadExisting
           ? ensureStateDefaults(entry!.data as StoreState)
@@ -317,38 +399,64 @@ async function mutateState<T>(
 
         const { result, persist = true } = mutator(current);
         if (!persist && hadExisting) {
+          globalForStore.__nakunActiveBackend = 'netlify-blobs';
+          globalForStore.__nakunLastBlobsError = null;
           return result;
         }
 
-        const writeRes = hadExisting && entry?.etag
-          ? await store.setJSON(BLOB_KEY, current, { onlyIfMatch: entry.etag })
-          : await store.setJSON(BLOB_KEY, current, { onlyIfNew: true });
+        const writeRes =
+          hadExisting && entry?.etag
+            ? await withTimeout(
+                store.setJSON(BLOB_KEY, current, { onlyIfMatch: entry.etag }),
+                4000,
+                'blobs-mutate-write'
+              )
+            : await withTimeout(
+                store.setJSON(BLOB_KEY, current, { onlyIfNew: true }),
+                4000,
+                'blobs-mutate-init'
+              );
 
         if (writeRes.modified) {
+          globalForStore.__nakunMemState = current;
+          globalForStore.__nakunActiveBackend = 'netlify-blobs';
+          globalForStore.__nakunLastBlobsError = null;
           return result;
         }
       }
-      throw new Error('تعذّر حفظ التعديلات بسبب ضغط الطلبات المتزامنة، يرجى المحاولة مجدداً.');
+      throw new Error(
+        'تعذّر حفظ التعديلات بسبب ضغط الطلبات المتزامنة، يرجى المحاولة مجدداً.'
+      );
     } catch (err) {
       if (err instanceof RegistrationError) {
         throw err;
       }
-      const errName = err instanceof Error ? err.name : '';
-      if (errName !== 'MissingBlobsEnvironmentError') {
-        throw err;
-      }
-      // Fall through to local/tmp/memory fallback if Blobs context is unavailable
+      const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      globalForStore.__nakunLastBlobsError = msg;
+      console.warn('[nakun-db] Netlify Blobs mutate fallback:', msg);
     }
   }
 
   return runWithLocalMutex(() => {
-    const { state } = readLocalFileState();
+    const state = readLocalFileState();
     const { result, persist = true } = mutator(state);
     if (persist) {
       writeLocalFileState(state);
     }
     return result;
   });
+}
+
+export function getStorageDiagnostics(): {
+  hasBlobsContext: boolean;
+  activeBackend: string;
+  lastBlobsError: string | null;
+} {
+  return {
+    hasBlobsContext: hasNetlifyBlobsContext(),
+    activeBackend: globalForStore.__nakunActiveBackend || 'uninitialized',
+    lastBlobsError: globalForStore.__nakunLastBlobsError ?? null,
+  };
 }
 
 function attachStats(
