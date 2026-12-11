@@ -4,12 +4,15 @@ import { getSetting } from './db';
 
 export const ADMIN_COOKIE_NAME = 'nakun_admin_session';
 
-function getSessionSecret(): string {
-  return process.env.SESSION_SECRET?.trim() || getSetting('session_secret', 'nakun-fallback-secret');
+async function getSessionSecret(): Promise<string> {
+  return (
+    process.env.SESSION_SECRET?.trim() ||
+    (await getSetting('session_secret', 'nakun-fallback-secret'))
+  );
 }
 
-export function verifyPassword(password: string): boolean {
-  const stored = getSetting('admin_password_hash', '');
+export async function verifyPassword(password: string): Promise<boolean> {
+  const stored = await getSetting('admin_password_hash', '');
   if (!stored || !stored.includes(':')) return false;
   const [salt, expectedHex] = stored.split(':');
   if (!salt || !expectedHex) return false;
@@ -20,14 +23,17 @@ export function verifyPassword(password: string): boolean {
   return timingSafeEqual(derived, expectedBuf);
 }
 
-export function createSessionToken(): string {
+export async function createSessionToken(): Promise<string> {
   const exp = Date.now() + 1000 * 60 * 60 * 24 * 7; // 7 days
   const payload = `admin.${exp}`;
-  const sig = createHmac('sha256', getSessionSecret()).update(payload).digest('hex');
+  const secret = await getSessionSecret();
+  const sig = createHmac('sha256', secret).update(payload).digest('hex');
   return `${payload}.${sig}`;
 }
 
-export function verifySessionToken(token: string | undefined | null): boolean {
+export async function verifySessionToken(
+  token: string | undefined | null
+): Promise<boolean> {
   if (!token) return false;
   const parts = token.split('.');
   if (parts.length !== 3) return false;
@@ -37,9 +43,8 @@ export function verifySessionToken(token: string | undefined | null): boolean {
   if (!Number.isFinite(exp) || Date.now() > exp) return false;
 
   const payload = `${role}.${expStr}`;
-  const expectedSig = createHmac('sha256', getSessionSecret())
-    .update(payload)
-    .digest('hex');
+  const secret = await getSessionSecret();
+  const expectedSig = createHmac('sha256', secret).update(payload).digest('hex');
 
   const sigBuf = Buffer.from(sigHex, 'hex');
   const expBuf = Buffer.from(expectedSig, 'hex');

@@ -17,7 +17,7 @@ export async function GET(
     return NextResponse.json({ error: 'غير مصرح.' }, { status: 401 });
   }
   const { id } = await context.params;
-  const data = getIhsanWithRegistrations(Number(id));
+  const data = await getIhsanWithRegistrations(Number(id));
   if (!data) {
     return NextResponse.json({ error: 'الإحسان غير موجود.' }, { status: 404 });
   }
@@ -46,7 +46,7 @@ export async function PATCH(
       return NextResponse.json({ error: 'بيانات غير صالحة.' }, { status: 400 });
     }
 
-    const updated = updateIhsan(ihsanId, {
+    const updated = await updateIhsan(ihsanId, {
       ihsan_number:
         body.ihsan_number !== undefined ? Number(body.ihsan_number) : undefined,
       title: typeof body.title === 'string' ? body.title : undefined,
@@ -125,7 +125,7 @@ export async function DELETE(
     return NextResponse.json({ error: 'غير مصرح.' }, { status: 401 });
   }
   const { id } = await context.params;
-  const ok = deleteIhsan(Number(id));
+  const ok = await deleteIhsan(Number(id));
   if (!ok) {
     return NextResponse.json({ error: 'الإحسان غير موجود.' }, { status: 404 });
   }

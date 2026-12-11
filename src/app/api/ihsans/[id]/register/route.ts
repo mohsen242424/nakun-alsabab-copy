@@ -25,7 +25,7 @@ export async function POST(
     const fullName = typeof body?.fullName === 'string' ? body.fullName : '';
     const phone = typeof body?.phone === 'string' ? body.phone : '';
 
-    const result = registerVolunteerAtomic(ihsanId, fullName, phone);
+    const result = await registerVolunteerAtomic(ihsanId, fullName, phone);
 
     return NextResponse.json(
       {

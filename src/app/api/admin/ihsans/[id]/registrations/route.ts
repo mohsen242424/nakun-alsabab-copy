@@ -30,7 +30,7 @@ export async function POST(
         ? (body.status as RegistrationStatus)
         : 'approved';
 
-    const registration = addManualRegistration(ihsanId, fullName, phone, status);
+    const registration = await addManualRegistration(ihsanId, fullName, phone, status);
     return NextResponse.json({ registration }, { status: 201 });
   } catch (error) {
     if (error instanceof RegistrationError) {

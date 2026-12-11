@@ -9,7 +9,7 @@ export async function GET() {
   if (!(await isAdminAuthenticated())) {
     return NextResponse.json({ error: 'غير مصرح.' }, { status: 401 });
   }
-  const ihsans = listAllIhsansWithStats();
+  const ihsans = await listAllIhsansWithStats();
   return NextResponse.json({ ihsans });
 }
 
@@ -69,7 +69,7 @@ export async function POST(request: Request) {
         ? (body.status as IhsanStatus)
         : 'open';
 
-    const created = createIhsan({
+    const created = await createIhsan({
       ihsan_number: ihsanNumber,
       title,
       category,

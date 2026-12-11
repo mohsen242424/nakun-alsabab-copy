@@ -28,7 +28,7 @@ export default async function PrintIhsanRosterPage({
   const filter =
     rawFilter === 'approved' || rawFilter === 'all' ? rawFilter : 'active';
 
-  const data = getIhsanWithRegistrations(Number(id));
+  const data = await getIhsanWithRegistrations(Number(id));
   if (!data) {
     notFound();
   }

@@ -4,6 +4,7 @@ out/
 data/*.sqlite
 data/*.sqlite-wal
 data/*.sqlite-shm
+data/*.json
 .env
 .env.local
 .DS_Store

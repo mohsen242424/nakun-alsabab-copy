@@ -5,7 +5,7 @@ export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
-    const overview = getPublicOverview();
+    const overview = await getPublicOverview();
     return NextResponse.json(overview, {
       headers: {
         'Cache-Control': 'no-store, max-age=0',

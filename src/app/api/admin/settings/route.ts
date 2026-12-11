@@ -8,7 +8,7 @@ export async function GET() {
   if (!(await isAdminAuthenticated())) {
     return NextResponse.json({ error: 'غير مصرح.' }, { status: 401 });
   }
-  return NextResponse.json({ settings: getSettings() });
+  return NextResponse.json({ settings: await getSettings() });
 }
 
 export async function PATCH(request: Request) {
@@ -38,7 +38,7 @@ export async function PATCH(request: Request) {
     );
   }
 
-  const settings = updateSettings({
+  const settings = await updateSettings({
     base_completed_ihsans:
       body.base_completed_ihsans !== undefined
         ? Number(body.base_completed_ihsans)

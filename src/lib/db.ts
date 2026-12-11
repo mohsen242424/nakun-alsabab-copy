@@ -1,7 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, scryptSync } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { getStore } from '@netlify/blobs';
 import {
   DEFAULT_BASE_COMPLETED_IHSANS,
   DEFAULT_INQUIRY_PHONE,
@@ -29,10 +30,54 @@ export class RegistrationError extends Error {
   }
 }
 
-function toPlain<T>(row: unknown): T {
-  if (!row || typeof row !== 'object') return row as T;
-  return { ...(row as Record<string, unknown>) } as T;
+interface StoredIhsan {
+  id: number;
+  ihsan_number: number;
+  title: string;
+  category: IhsanCategory;
+  description: string;
+  event_date: string;
+  gathering_time: string;
+  end_time: string | null;
+  location_name: string;
+  gathering_point: string | null;
+  maps_url: string | null;
+  transport_note: string;
+  meal_note: string | null;
+  max_volunteers: number;
+  status: IhsanStatus;
+  manual_closed: number;
+  created_at: string;
+  updated_at: string;
 }
+
+interface StoredRegistration {
+  id: number;
+  ihsan_id: number;
+  full_name: string;
+  phone_raw: string;
+  phone_normalized: string;
+  status: RegistrationStatus;
+  whatsapp_sent_at: string | null;
+  admin_note: string | null;
+  created_at: string;
+}
+
+interface StoreState {
+  nextIhsanId: number;
+  nextRegistrationId: number;
+  settings: Record<string, string>;
+  ihsans: StoredIhsan[];
+  registrations: StoredRegistration[];
+}
+
+const BLOB_STORE_NAME = 'nakun-alsabab';
+const BLOB_KEY = 'db-state-v1';
+
+const globalForStore = globalThis as unknown as {
+  __nakunMemState?: StoreState;
+  __nakunLocalQueue?: Promise<unknown>;
+};
 
 function hashPasswordRaw(password: string): string {
   const salt = randomBytes(16).toString('hex');
@@ -47,174 +92,287 @@ function getNextSaturdayIso(): string {
   return target.toISOString().slice(0, 10);
 }
 
-const DB_DIR = path.join(process.cwd(), 'data');
-const DB_PATH = path.join(DB_DIR, 'nakun-alsabab.sqlite');
-
-const globalForDb = globalThis as unknown as {
-  __nakunDb?: DatabaseSync;
-  __nakunDbInit?: boolean;
-};
-
-export function getDb(): DatabaseSync {
-  if (!globalForDb.__nakunDb) {
-    fs.mkdirSync(DB_DIR, { recursive: true });
-    const db = new DatabaseSync(DB_PATH);
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
-    `);
-    globalForDb.__nakunDb = db;
-  }
-
-  if (!globalForDb.__nakunDbInit) {
-    initSchemaAndSeed(globalForDb.__nakunDb);
-    globalForDb.__nakunDbInit = true;
-  }
-
-  return globalForDb.__nakunDb;
+function nowSqliteIso(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 19);
 }
 
-function initSchemaAndSeed(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS ihsans (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ihsan_number INTEGER NOT NULL UNIQUE,
-      title TEXT NOT NULL,
-      category TEXT NOT NULL,
-      description TEXT NOT NULL,
-      event_date TEXT NOT NULL,
-      gathering_time TEXT NOT NULL,
-      end_time TEXT,
-      location_name TEXT NOT NULL,
-      gathering_point TEXT,
-      maps_url TEXT,
-      transport_note TEXT NOT NULL,
-      meal_note TEXT,
-      max_volunteers INTEGER NOT NULL,
-      status TEXT NOT NULL DEFAULT 'open',
-      manual_closed INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS registrations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      ihsan_id INTEGER NOT NULL REFERENCES ihsans(id) ON DELETE CASCADE,
-      full_name TEXT NOT NULL,
-      phone_raw TEXT NOT NULL,
-      phone_normalized TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',
-      whatsapp_sent_at TEXT,
-      admin_note TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE(ihsan_id, phone_normalized)
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_registrations_ihsan ON registrations(ihsan_id);
-    CREATE INDEX IF NOT EXISTS idx_registrations_phone ON registrations(phone_normalized);
-  `);
-
-  const upsertDefault = db.prepare(
-    'INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)'
-  );
-
-  upsertDefault.run('base_completed_ihsans', String(DEFAULT_BASE_COMPLETED_IHSANS));
-  upsertDefault.run('inquiry_phone', DEFAULT_INQUIRY_PHONE);
-  upsertDefault.run('whatsapp_acceptance_template', DEFAULT_WHATSAPP_TEMPLATE);
-  upsertDefault.run('session_secret', randomBytes(32).toString('hex'));
-
+function createInitialState(): StoreState {
+  const now = nowSqliteIso();
+  const sampleDate = getNextSaturdayIso();
   const initialPassword = process.env.ADMIN_PASSWORD?.trim() || 'nakun2026';
-  upsertDefault.run('admin_password_hash', hashPasswordRaw(initialPassword));
-
-  // Seed initial sample Ihsan 83 only if the table is completely empty
-  const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM ihsans').get() as { cnt: number };
-  if (Number(countRow?.cnt ?? 0) === 0) {
-    const sampleDate = getNextSaturdayIso();
-    const insertIhsan = db.prepare(`
-      INSERT INTO ihsans (
-        ihsan_number, title, category, description, event_date,
-        gathering_time, end_time, location_name, gathering_point,
-        maps_url, transport_note, meal_note, max_volunteers, status, manual_closed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', 0)
-    `);
-    const info = insertIhsan.run(
-      83,
-      'كسوة وألعاب ووجبة مع الأطفال الأيتام',
-      'children',
-      'رح نكون مع الأطفال في محل الملابس لنساعدهم باختيار كسوتهم، وبعدها نلعب ونلون معهم، ونتناول وجبة الطعام سوا ونوزع هدايا من القلب للقلب.',
-      sampleDate,
-      '03:00 مساءً',
-      '06:30 مساءً',
-      'أڤينيو مول — الصويفية',
-      'داخل المول — عند مدينة الألعاب الطابق الثالث',
-      'https://maps.app.goo.gl/M2dBr4F1NtKiwwYi6?g_st=ic',
-      'غير مؤمنة — يرجى التوجه مباشرة إلى الموقع',
-      'وجبتك ووجبة الطفل مؤمنة، ورح تعرفونا من فيستاتنا المميزة باللون البرتقالي',
-      20
-    );
-
-    const ihsanId = Number(info.lastInsertRowid);
-    const insertReg = db.prepare(`
-      INSERT INTO registrations (
-        ihsan_id, full_name, phone_raw, phone_normalized, status, whatsapp_sent_at
-      ) VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    insertReg.run(
-      ihsanId,
-      'سارة محمد الحسن',
-      '0791234567',
-      '962791234567',
-      'approved',
-      new Date().toISOString()
-    );
-    insertReg.run(
-      ihsanId,
-      'عمر خالد الزعبي',
-      '0787654321',
-      '962787654321',
-      'pending',
-      null
-    );
-  }
-}
-
-function attachStats(row: Record<string, unknown>): IhsanRecord {
-  const plain = toPlain<Record<string, unknown>>(row);
-  const maxV = Number(plain.max_volunteers ?? 0);
-  const approved = Number(plain.approved_count ?? 0);
-  const pending = Number(plain.pending_count ?? 0);
-  const rejected = Number(plain.rejected_count ?? 0);
-  const active = approved + pending;
-  const remaining = Math.max(0, maxV - active);
-  const status = String(plain.status) as IhsanStatus;
-  const manualClosed = Number(plain.manual_closed ?? 0);
-  const isFull = remaining <= 0 || status === 'closed' || manualClosed === 1;
 
   return {
-    id: Number(plain.id),
-    ihsan_number: Number(plain.ihsan_number),
-    title: String(plain.title),
-    category: String(plain.category) as IhsanCategory,
-    description: String(plain.description),
-    event_date: String(plain.event_date),
-    gathering_time: String(plain.gathering_time),
-    end_time: plain.end_time ? String(plain.end_time) : null,
-    location_name: String(plain.location_name),
-    gathering_point: plain.gathering_point ? String(plain.gathering_point) : null,
-    maps_url: plain.maps_url ? String(plain.maps_url) : null,
-    transport_note: String(plain.transport_note),
-    meal_note: plain.meal_note ? String(plain.meal_note) : null,
-    max_volunteers: maxV,
-    status,
-    manual_closed: manualClosed,
-    created_at: String(plain.created_at),
-    updated_at: String(plain.updated_at),
+    nextIhsanId: 2,
+    nextRegistrationId: 3,
+    settings: {
+      base_completed_ihsans: String(DEFAULT_BASE_COMPLETED_IHSANS),
+      inquiry_phone: DEFAULT_INQUIRY_PHONE,
+      whatsapp_acceptance_template: DEFAULT_WHATSAPP_TEMPLATE,
+      session_secret: randomBytes(32).toString('hex'),
+      admin_password_hash: hashPasswordRaw(initialPassword),
+    },
+    ihsans: [
+      {
+        id: 1,
+        ihsan_number: 83,
+        title: 'كسوة وألعاب ووجبة مع الأطفال الأيتام',
+        category: 'children',
+        description:
+          'رح نكون مع الأطفال في محل الملابس لنساعدهم باختيار كسوتهم، وبعدها نلعب ونلون معهم، ونتناول وجبة الطعام سوا ونوزع هدايا من القلب للقلب.',
+        event_date: sampleDate,
+        gathering_time: '03:00 مساءً',
+        end_time: '06:30 مساءً',
+        location_name: 'أڤينيو مول — الصويفية',
+        gathering_point: 'داخل المول — عند مدينة الألعاب الطابق الثالث',
+        maps_url: 'https://maps.app.goo.gl/M2dBr4F1NtKiwwYi6?g_st=ic',
+        transport_note: 'غير مؤمنة — يرجى التوجه مباشرة إلى الموقع',
+        meal_note:
+          'وجبتك ووجبة الطفل مؤمنة، ورح تعرفونا من فيستاتنا المميزة باللون البرتقالي',
+        max_volunteers: 20,
+        status: 'open',
+        manual_closed: 0,
+        created_at: now,
+        updated_at: now,
+      },
+    ],
+    registrations: [
+      {
+        id: 1,
+        ihsan_id: 1,
+        full_name: 'سارة محمد الحسن',
+        phone_raw: '0791234567',
+        phone_normalized: '962791234567',
+        status: 'approved',
+        whatsapp_sent_at: new Date().toISOString(),
+        admin_note: null,
+        created_at: now,
+      },
+      {
+        id: 2,
+        ihsan_id: 1,
+        full_name: 'عمر خالد الزعبي',
+        phone_raw: '0787654321',
+        phone_normalized: '962787654321',
+        status: 'pending',
+        whatsapp_sent_at: null,
+        admin_note: null,
+        created_at: now,
+      },
+    ],
+  };
+}
+
+function ensureStateDefaults(state: StoreState): StoreState {
+  const cloned: StoreState = {
+    nextIhsanId: Number(state.nextIhsanId) || 1,
+    nextRegistrationId: Number(state.nextRegistrationId) || 1,
+    settings: { ...(state.settings || {}) },
+    ihsans: Array.isArray(state.ihsans) ? state.ihsans.map((i) => ({ ...i })) : [],
+    registrations: Array.isArray(state.registrations)
+      ? state.registrations.map((r) => ({ ...r }))
+      : [],
+  };
+
+  if (!cloned.settings.base_completed_ihsans) {
+    cloned.settings.base_completed_ihsans = String(DEFAULT_BASE_COMPLETED_IHSANS);
+  }
+  if (!cloned.settings.inquiry_phone) {
+    cloned.settings.inquiry_phone = DEFAULT_INQUIRY_PHONE;
+  }
+  if (!cloned.settings.whatsapp_acceptance_template) {
+    cloned.settings.whatsapp_acceptance_template = DEFAULT_WHATSAPP_TEMPLATE;
+  }
+  if (!cloned.settings.session_secret) {
+    cloned.settings.session_secret = randomBytes(32).toString('hex');
+  }
+  if (!cloned.settings.admin_password_hash) {
+    const initialPassword = process.env.ADMIN_PASSWORD?.trim() || 'nakun2026';
+    cloned.settings.admin_password_hash = hashPasswordRaw(initialPassword);
+  }
+  return cloned;
+}
+
+function shouldUseNetlifyBlobs(): boolean {
+  return (
+    process.env.NETLIFY === 'true' ||
+    Boolean(process.env.NETLIFY_BLOBS_CONTEXT) ||
+    Boolean(process.env.SITE_ID)
+  );
+}
+
+function getNetlifyBlobStore() {
+  return getStore({
+    name: BLOB_STORE_NAME,
+    consistency: 'strong',
+  });
+}
+
+function getLocalFileCandidates(): string[] {
+  return [
+    path.join(process.cwd(), 'data', 'nakun-alsabab.json'),
+    path.join(os.tmpdir(), 'nakun-alsabab.json'),
+  ];
+}
+
+function readLocalFileState(): { state: StoreState; filePath: string | null } {
+  for (const filePath of getLocalFileCandidates()) {
+    try {
+      if (fs.existsSync(filePath)) {
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const parsed = JSON.parse(raw) as StoreState;
+        return { state: ensureStateDefaults(parsed), filePath };
+      }
+    } catch {
+      // try next path
+    }
+  }
+
+  const seeded = globalForStore.__nakunMemState
+    ? ensureStateDefaults(globalForStore.__nakunMemState)
+    : createInitialState();
+
+  const savedPath = writeLocalFileState(seeded);
+  globalForStore.__nakunMemState = seeded;
+  return { state: seeded, filePath: savedPath };
+}
+
+function writeLocalFileState(state: StoreState): string | null {
+  globalForStore.__nakunMemState = state;
+  const serialized = JSON.stringify(state, null, 2);
+
+  for (const filePath of getLocalFileCandidates()) {
+    try {
+      const dir = path.dirname(filePath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, filePath);
+      return filePath;
+    } catch {
+      // try next writable location (e.g., os.tmpdir on read-only serverless FS)
+    }
+  }
+  return null;
+}
+
+async function runWithLocalMutex<T>(fn: () => Promise<T> | T): Promise<T> {
+  const prev = globalForStore.__nakunLocalQueue ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  globalForStore.__nakunLocalQueue = prev.then(() => next, () => next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function readState(): Promise<StoreState> {
+  if (shouldUseNetlifyBlobs()) {
+    try {
+      const store = getNetlifyBlobStore();
+      const entry = await store.getWithMetadata(BLOB_KEY, { type: 'json' });
+      if (entry?.data) {
+        return ensureStateDefaults(entry.data as StoreState);
+      }
+
+      const seeded = createInitialState();
+      try {
+        await store.setJSON(BLOB_KEY, seeded, { onlyIfNew: true });
+        return seeded;
+      } catch {
+        const retryEntry = await store.getWithMetadata(BLOB_KEY, {
+          type: 'json',
+        });
+        if (retryEntry?.data) {
+          return ensureStateDefaults(retryEntry.data as StoreState);
+        }
+      }
+      return seeded;
+    } catch {
+      // Fall through cleanly if Blobs environment isn't active (e.g., during static build)
+    }
+  }
+
+  return runWithLocalMutex(() => readLocalFileState().state);
+}
+
+async function mutateState<T>(
+  mutator: (state: StoreState) => { result: T; persist?: boolean }
+): Promise<T> {
+  if (shouldUseNetlifyBlobs()) {
+    try {
+      const store = getNetlifyBlobStore();
+      const maxAttempts = 6;
+
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const entry = await store.getWithMetadata(BLOB_KEY, { type: 'json' });
+        const hadExisting = Boolean(entry?.data);
+        const current = hadExisting
+          ? ensureStateDefaults(entry!.data as StoreState)
+          : createInitialState();
+
+        const { result, persist = true } = mutator(current);
+        if (!persist && hadExisting) {
+          return result;
+        }
+
+        const writeRes = hadExisting && entry?.etag
+          ? await store.setJSON(BLOB_KEY, current, { onlyIfMatch: entry.etag })
+          : await store.setJSON(BLOB_KEY, current, { onlyIfNew: true });
+
+        if (writeRes.modified) {
+          return result;
+        }
+      }
+      throw new Error('تعذّر حفظ التعديلات بسبب ضغط الطلبات المتزامنة، يرجى المحاولة مجدداً.');
+    } catch (err) {
+      if (err instanceof RegistrationError) {
+        throw err;
+      }
+      const errName = err instanceof Error ? err.name : '';
+      if (errName !== 'MissingBlobsEnvironmentError') {
+        throw err;
+      }
+      // Fall through to local/tmp/memory fallback if Blobs context is unavailable
+    }
+  }
+
+  return runWithLocalMutex(() => {
+    const { state } = readLocalFileState();
+    const { result, persist = true } = mutator(state);
+    if (persist) {
+      writeLocalFileState(state);
+    }
+    return result;
+  });
+}
+
+function attachStats(
+  ihsan: StoredIhsan,
+  registrations: StoredRegistration[]
+): IhsanRecord {
+  let approved = 0;
+  let pending = 0;
+  let rejected = 0;
+
+  for (const reg of registrations) {
+    if (reg.ihsan_id !== ihsan.id) continue;
+    if (reg.status === 'approved') approved++;
+    else if (reg.status === 'pending') pending++;
+    else if (reg.status === 'rejected') rejected++;
+  }
+
+  const active = approved + pending;
+  const remaining = Math.max(0, ihsan.max_volunteers - active);
+  const isFull =
+    remaining <= 0 || ihsan.status === 'closed' || ihsan.manual_closed === 1;
+
+  return {
+    ...ihsan,
     active_count: active,
     approved_count: approved,
     pending_count: pending,
@@ -224,170 +382,178 @@ function attachStats(row: Record<string, unknown>): IhsanRecord {
   };
 }
 
-const IHSAN_WITH_STATS_SQL = `
-  SELECT
-    i.*,
-    COALESCE(SUM(CASE WHEN r.status = 'approved' THEN 1 ELSE 0 END), 0) AS approved_count,
-    COALESCE(SUM(CASE WHEN r.status = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
-    COALESCE(SUM(CASE WHEN r.status = 'rejected' THEN 1 ELSE 0 END), 0) AS rejected_count
-  FROM ihsans i
-  LEFT JOIN registrations r ON r.ihsan_id = i.id
-`;
-
-export function getSetting(key: string, fallback = ''): string {
-  const db = getDb();
-  const row = db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
-    | { value: string }
-    | undefined;
-  return row ? String(row.value) : fallback;
+export async function getSetting(key: string, fallback = ''): Promise<string> {
+  const state = await readState();
+  return state.settings[key] !== undefined ? state.settings[key] : fallback;
 }
 
-export function setSetting(key: string, value: string): void {
-  const db = getDb();
-  db.prepare(
-    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-  ).run(key, value);
+export async function setSetting(key: string, value: string): Promise<void> {
+  await mutateState((state) => {
+    state.settings[key] = value;
+    return { result: undefined };
+  });
 }
 
-export function getSettings(): SiteSettings {
+export async function getSettings(): Promise<SiteSettings> {
+  const state = await readState();
   const base = Number(
-    getSetting('base_completed_ihsans', String(DEFAULT_BASE_COMPLETED_IHSANS))
+    state.settings.base_completed_ihsans ?? DEFAULT_BASE_COMPLETED_IHSANS
   );
   return {
-    base_completed_ihsans: Number.isFinite(base) ? base : DEFAULT_BASE_COMPLETED_IHSANS,
-    inquiry_phone: getSetting('inquiry_phone', DEFAULT_INQUIRY_PHONE),
-    whatsapp_acceptance_template: getSetting(
-      'whatsapp_acceptance_template',
-      DEFAULT_WHATSAPP_TEMPLATE
-    ),
+    base_completed_ihsans: Number.isFinite(base)
+      ? base
+      : DEFAULT_BASE_COMPLETED_IHSANS,
+    inquiry_phone: state.settings.inquiry_phone || DEFAULT_INQUIRY_PHONE,
+    whatsapp_acceptance_template:
+      state.settings.whatsapp_acceptance_template || DEFAULT_WHATSAPP_TEMPLATE,
   };
 }
 
-export function updateSettings(input: {
+export async function updateSettings(input: {
   base_completed_ihsans?: number;
   inquiry_phone?: string;
   whatsapp_acceptance_template?: string;
   new_password?: string;
-}): SiteSettings {
-  if (
-    typeof input.base_completed_ihsans === 'number' &&
-    Number.isFinite(input.base_completed_ihsans) &&
-    input.base_completed_ihsans >= 0
-  ) {
-    setSetting('base_completed_ihsans', String(Math.floor(input.base_completed_ihsans)));
-  }
-  if (typeof input.inquiry_phone === 'string' && input.inquiry_phone.trim()) {
-    setSetting('inquiry_phone', input.inquiry_phone.trim());
-  }
-  if (
-    typeof input.whatsapp_acceptance_template === 'string' &&
-    input.whatsapp_acceptance_template.trim()
-  ) {
-    setSetting('whatsapp_acceptance_template', input.whatsapp_acceptance_template);
-  }
-  if (typeof input.new_password === 'string' && input.new_password.trim().length >= 4) {
-    setSetting('admin_password_hash', hashPasswordRaw(input.new_password.trim()));
-  }
-  return getSettings();
+}): Promise<SiteSettings> {
+  return mutateState((state) => {
+    if (
+      typeof input.base_completed_ihsans === 'number' &&
+      Number.isFinite(input.base_completed_ihsans) &&
+      input.base_completed_ihsans >= 0
+    ) {
+      state.settings.base_completed_ihsans = String(
+        Math.floor(input.base_completed_ihsans)
+      );
+    }
+    if (typeof input.inquiry_phone === 'string' && input.inquiry_phone.trim()) {
+      state.settings.inquiry_phone = input.inquiry_phone.trim();
+    }
+    if (
+      typeof input.whatsapp_acceptance_template === 'string' &&
+      input.whatsapp_acceptance_template.trim()
+    ) {
+      state.settings.whatsapp_acceptance_template =
+        input.whatsapp_acceptance_template;
+    }
+    if (
+      typeof input.new_password === 'string' &&
+      input.new_password.trim().length >= 4
+    ) {
+      state.settings.admin_password_hash = hashPasswordRaw(
+        input.new_password.trim()
+      );
+    }
+
+    const base = Number(
+      state.settings.base_completed_ihsans ?? DEFAULT_BASE_COMPLETED_IHSANS
+    );
+    return {
+      result: {
+        base_completed_ihsans: Number.isFinite(base)
+          ? base
+          : DEFAULT_BASE_COMPLETED_IHSANS,
+        inquiry_phone: state.settings.inquiry_phone || DEFAULT_INQUIRY_PHONE,
+        whatsapp_acceptance_template:
+          state.settings.whatsapp_acceptance_template ||
+          DEFAULT_WHATSAPP_TEMPLATE,
+      },
+    };
+  });
 }
 
-export function getPublicOverview(): PublicOverview {
-  const db = getDb();
-  const settings = getSettings();
-
-  const completedRow = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM ihsans WHERE status = 'completed'`)
-    .get() as { cnt: number };
-
+export async function getPublicOverview(): Promise<PublicOverview> {
+  const state = await readState();
+  const base = Number(
+    state.settings.base_completed_ihsans ?? DEFAULT_BASE_COMPLETED_IHSANS
+  );
+  const completedRows = state.ihsans.filter(
+    (i) => i.status === 'completed'
+  ).length;
   const totalCompletedIhsans =
-    settings.base_completed_ihsans + Number(completedRow?.cnt ?? 0);
+    (Number.isFinite(base) ? base : DEFAULT_BASE_COMPLETED_IHSANS) +
+    completedRows;
 
-  const openRows = db
-    .prepare(
-      `${IHSAN_WITH_STATS_SQL} WHERE i.status = 'open' GROUP BY i.id ORDER BY i.event_date ASC, i.ihsan_number ASC`
-    )
-    .all() as Record<string, unknown>[];
+  const openRows = state.ihsans
+    .filter((i) => i.status === 'open')
+    .sort((a, b) => {
+      const dateCmp = a.event_date.localeCompare(b.event_date);
+      return dateCmp !== 0 ? dateCmp : a.ihsan_number - b.ihsan_number;
+    });
 
-  let activeList = openRows.map(attachStats);
+  let activeList = openRows.map((i) => attachStats(i, state.registrations));
 
   if (activeList.length === 0) {
-    const latestClosedRows = db
-      .prepare(
-        `${IHSAN_WITH_STATS_SQL} WHERE i.status = 'closed' GROUP BY i.id ORDER BY i.updated_at DESC, i.ihsan_number DESC LIMIT 1`
-      )
-      .all() as Record<string, unknown>[];
-    activeList = latestClosedRows.map(attachStats);
+    const latestClosed = state.ihsans
+      .filter((i) => i.status === 'closed')
+      .sort((a, b) => {
+        const updCmp = b.updated_at.localeCompare(a.updated_at);
+        return updCmp !== 0 ? updCmp : b.ihsan_number - a.ihsan_number;
+      })
+      .slice(0, 1);
+    activeList = latestClosed.map((i) => attachStats(i, state.registrations));
   }
 
   return {
     totalCompletedIhsans,
     openOrLatestIhsans: activeList,
-    inquiryPhone: settings.inquiry_phone,
+    inquiryPhone: state.settings.inquiry_phone || DEFAULT_INQUIRY_PHONE,
   };
 }
 
-export function listAllIhsansWithStats(): IhsanRecord[] {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `${IHSAN_WITH_STATS_SQL} GROUP BY i.id ORDER BY CASE i.status WHEN 'open' THEN 0 WHEN 'closed' THEN 1 WHEN 'draft' THEN 2 ELSE 3 END, i.ihsan_number DESC`
-    )
-    .all() as Record<string, unknown>[];
-  return rows.map(attachStats);
+const STATUS_ORDER: Record<IhsanStatus, number> = {
+  open: 0,
+  closed: 1,
+  draft: 2,
+  completed: 3,
+};
+
+export async function listAllIhsansWithStats(): Promise<IhsanRecord[]> {
+  const state = await readState();
+  return [...state.ihsans]
+    .sort((a, b) => {
+      const sCmp = (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9);
+      return sCmp !== 0 ? sCmp : b.ihsan_number - a.ihsan_number;
+    })
+    .map((i) => attachStats(i, state.registrations));
 }
 
-export function getIhsanById(id: number): IhsanRecord | null {
-  const db = getDb();
-  const row = db
-    .prepare(`${IHSAN_WITH_STATS_SQL} WHERE i.id = ? GROUP BY i.id`)
-    .get(id) as Record<string, unknown> | undefined;
-  return row ? attachStats(row) : null;
+export async function getIhsanById(id: number): Promise<IhsanRecord | null> {
+  const state = await readState();
+  const found = state.ihsans.find((i) => i.id === id);
+  return found ? attachStats(found, state.registrations) : null;
 }
 
-export function getIhsanWithRegistrations(id: number): {
+export async function getIhsanWithRegistrations(id: number): Promise<{
   ihsan: IhsanRecord;
   registrations: RegistrationRecord[];
-} | null {
-  const ihsan = getIhsanById(id);
-  if (!ihsan) return null;
+} | null> {
+  const state = await readState();
+  const found = state.ihsans.find((i) => i.id === id);
+  if (!found) return null;
 
-  const db = getDb();
-  const rows = db
-    .prepare(
-      `
-      SELECT
-        r.*,
-        (
-          SELECT COUNT(*)
-          FROM registrations r2
-          WHERE r2.phone_normalized = r.phone_normalized
-            AND r2.status = 'approved'
-            AND r2.ihsan_id != r.ihsan_id
-        ) AS prior_approved_count
-      FROM registrations r
-      WHERE r.ihsan_id = ?
-      ORDER BY r.created_at ASC, r.id ASC
-    `
-    )
-    .all(id) as Record<string, unknown>[];
+  const regsForIhsan = state.registrations
+    .filter((r) => r.ihsan_id === id)
+    .sort((a, b) => {
+      const cCmp = a.created_at.localeCompare(b.created_at);
+      return cCmp !== 0 ? cCmp : a.id - b.id;
+    })
+    .map((r) => {
+      const priorApprovedCount = state.registrations.filter(
+        (other) =>
+          other.phone_normalized === r.phone_normalized &&
+          other.status === 'approved' &&
+          other.ihsan_id !== r.ihsan_id
+      ).length;
+      return {
+        ...r,
+        prior_approved_count: priorApprovedCount,
+      };
+    });
 
-  const registrations: RegistrationRecord[] = rows.map((row) => {
-    const p = toPlain<Record<string, unknown>>(row);
-    return {
-      id: Number(p.id),
-      ihsan_id: Number(p.ihsan_id),
-      full_name: String(p.full_name),
-      phone_raw: String(p.phone_raw),
-      phone_normalized: String(p.phone_normalized),
-      status: String(p.status) as RegistrationStatus,
-      whatsapp_sent_at: p.whatsapp_sent_at ? String(p.whatsapp_sent_at) : null,
-      admin_note: p.admin_note ? String(p.admin_note) : null,
-      created_at: String(p.created_at),
-      prior_approved_count: Number(p.prior_approved_count ?? 0),
-    };
-  });
-
-  return { ihsan, registrations };
+  return {
+    ihsan: attachStats(found, state.registrations),
+    registrations: regsForIhsan,
+  };
 }
 
 export interface CreateIhsanInput {
@@ -407,140 +573,136 @@ export interface CreateIhsanInput {
   status?: IhsanStatus;
 }
 
-export function createIhsan(input: CreateIhsanInput): IhsanRecord {
-  const db = getDb();
-  const status: IhsanStatus = input.status || 'open';
-  const manualClosed = status === 'closed' ? 1 : 0;
-  const info = db
-    .prepare(
-      `
-      INSERT INTO ihsans (
-        ihsan_number, title, category, description, event_date,
-        gathering_time, end_time, location_name, gathering_point,
-        maps_url, transport_note, meal_note, max_volunteers, status, manual_closed
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `
-    )
-    .run(
-      input.ihsan_number,
-      input.title.trim(),
-      input.category,
-      input.description.trim(),
-      input.event_date,
-      input.gathering_time.trim(),
-      input.end_time?.trim() || null,
-      input.location_name.trim(),
-      input.gathering_point?.trim() || null,
-      input.maps_url?.trim() || null,
-      input.transport_note.trim(),
-      input.meal_note?.trim() || null,
-      input.max_volunteers,
-      status,
-      manualClosed
-    );
+export async function createIhsan(input: CreateIhsanInput): Promise<IhsanRecord> {
+  return mutateState((state) => {
+    const dup = state.ihsans.some((i) => i.ihsan_number === input.ihsan_number);
+    if (dup) {
+      throw new Error('UNIQUE constraint failed: ihsans.ihsan_number');
+    }
 
-  return getIhsanById(Number(info.lastInsertRowid))!;
+    const now = nowSqliteIso();
+    const status: IhsanStatus = input.status || 'open';
+    const manualClosed = status === 'closed' ? 1 : 0;
+
+    const newIhsan: StoredIhsan = {
+      id: state.nextIhsanId++,
+      ihsan_number: input.ihsan_number,
+      title: input.title.trim(),
+      category: input.category,
+      description: input.description.trim(),
+      event_date: input.event_date,
+      gathering_time: input.gathering_time.trim(),
+      end_time: input.end_time?.trim() || null,
+      location_name: input.location_name.trim(),
+      gathering_point: input.gathering_point?.trim() || null,
+      maps_url: input.maps_url?.trim() || null,
+      transport_note: input.transport_note.trim(),
+      meal_note: input.meal_note?.trim() || null,
+      max_volunteers: input.max_volunteers,
+      status,
+      manual_closed: manualClosed,
+      created_at: now,
+      updated_at: now,
+    };
+
+    state.ihsans.push(newIhsan);
+    return { result: attachStats(newIhsan, state.registrations) };
+  });
 }
 
-export function updateIhsan(
+export async function updateIhsan(
   id: number,
   input: Partial<CreateIhsanInput> & { manual_closed?: number }
-): IhsanRecord | null {
-  const existing = getIhsanById(id);
-  if (!existing) return null;
+): Promise<IhsanRecord | null> {
+  return mutateState((state) => {
+    const existing = state.ihsans.find((i) => i.id === id);
+    if (!existing) {
+      return { result: null, persist: false };
+    }
 
-  const db = getDb();
-  const nextStatus = input.status ?? existing.status;
-  let nextManualClosed =
-    typeof input.manual_closed === 'number'
-      ? input.manual_closed
-      : existing.manual_closed;
+    if (
+      input.ihsan_number !== undefined &&
+      input.ihsan_number !== existing.ihsan_number &&
+      state.ihsans.some((i) => i.id !== id && i.ihsan_number === input.ihsan_number)
+    ) {
+      throw new Error('UNIQUE constraint failed: ihsans.ihsan_number');
+    }
 
-  if (input.status === 'open') {
-    nextManualClosed = 0;
-  } else if (input.status === 'closed') {
-    nextManualClosed = 1;
-  }
+    const nextStatus = input.status ?? existing.status;
+    let nextManualClosed =
+      typeof input.manual_closed === 'number'
+        ? input.manual_closed
+        : existing.manual_closed;
 
-  db.prepare(
-    `
-    UPDATE ihsans SET
-      ihsan_number = ?,
-      title = ?,
-      category = ?,
-      description = ?,
-      event_date = ?,
-      gathering_time = ?,
-      end_time = ?,
-      location_name = ?,
-      gathering_point = ?,
-      maps_url = ?,
-      transport_note = ?,
-      meal_note = ?,
-      max_volunteers = ?,
-      status = ?,
-      manual_closed = ?,
-      updated_at = datetime('now')
-    WHERE id = ?
-  `
-  ).run(
-    input.ihsan_number ?? existing.ihsan_number,
-    input.title !== undefined ? input.title.trim() : existing.title,
-    input.category ?? existing.category,
-    input.description !== undefined ? input.description.trim() : existing.description,
-    input.event_date ?? existing.event_date,
-    input.gathering_time !== undefined
-      ? input.gathering_time.trim()
-      : existing.gathering_time,
-    input.end_time !== undefined ? input.end_time?.trim() || null : existing.end_time,
-    input.location_name !== undefined
-      ? input.location_name.trim()
-      : existing.location_name,
-    input.gathering_point !== undefined
-      ? input.gathering_point?.trim() || null
-      : existing.gathering_point,
-    input.maps_url !== undefined ? input.maps_url?.trim() || null : existing.maps_url,
-    input.transport_note !== undefined
-      ? input.transport_note.trim()
-      : existing.transport_note,
-    input.meal_note !== undefined ? input.meal_note?.trim() || null : existing.meal_note,
-    input.max_volunteers ?? existing.max_volunteers,
-    nextStatus,
-    nextManualClosed,
-    id
-  );
+    if (input.status === 'open') {
+      nextManualClosed = 0;
+    } else if (input.status === 'closed') {
+      nextManualClosed = 1;
+    }
 
-  // If max_volunteers increased or reopened, evaluate capacity
-  const updated = getIhsanById(id)!;
-  if (
-    updated.status === 'open' &&
-    updated.manual_closed === 0 &&
-    updated.active_count >= updated.max_volunteers
-  ) {
-    db.prepare(
-      `UPDATE ihsans SET status = 'closed', updated_at = datetime('now') WHERE id = ?`
-    ).run(id);
-    return getIhsanById(id)!;
-  }
+    existing.ihsan_number = input.ihsan_number ?? existing.ihsan_number;
+    if (input.title !== undefined) existing.title = input.title.trim();
+    if (input.category !== undefined) existing.category = input.category;
+    if (input.description !== undefined)
+      existing.description = input.description.trim();
+    if (input.event_date !== undefined) existing.event_date = input.event_date;
+    if (input.gathering_time !== undefined)
+      existing.gathering_time = input.gathering_time.trim();
+    if (input.end_time !== undefined)
+      existing.end_time = input.end_time?.trim() || null;
+    if (input.location_name !== undefined)
+      existing.location_name = input.location_name.trim();
+    if (input.gathering_point !== undefined)
+      existing.gathering_point = input.gathering_point?.trim() || null;
+    if (input.maps_url !== undefined)
+      existing.maps_url = input.maps_url?.trim() || null;
+    if (input.transport_note !== undefined)
+      existing.transport_note = input.transport_note.trim();
+    if (input.meal_note !== undefined)
+      existing.meal_note = input.meal_note?.trim() || null;
+    if (input.max_volunteers !== undefined)
+      existing.max_volunteers = input.max_volunteers;
 
-  return updated;
+    existing.status = nextStatus;
+    existing.manual_closed = nextManualClosed;
+    existing.updated_at = nowSqliteIso();
+
+    const stats = attachStats(existing, state.registrations);
+    if (
+      existing.status === 'open' &&
+      existing.manual_closed === 0 &&
+      stats.active_count >= existing.max_volunteers
+    ) {
+      existing.status = 'closed';
+      existing.updated_at = nowSqliteIso();
+      return { result: attachStats(existing, state.registrations) };
+    }
+
+    return { result: stats };
+  });
 }
 
-export function deleteIhsan(id: number): boolean {
-  const db = getDb();
-  const res = db.prepare('DELETE FROM ihsans WHERE id = ?').run(id);
-  return Number(res.changes) > 0;
+export async function deleteIhsan(id: number): Promise<boolean> {
+  return mutateState((state) => {
+    const before = state.ihsans.length;
+    state.ihsans = state.ihsans.filter((i) => i.id !== id);
+    if (state.ihsans.length === before) {
+      return { result: false, persist: false };
+    }
+    state.registrations = state.registrations.filter((r) => r.ihsan_id !== id);
+    return { result: true };
+  });
 }
 
-export function registerVolunteerAtomic(
+export async function registerVolunteerAtomic(
   ihsanId: number,
   fullNameRaw: string,
   phoneRaw: string
-): {
+): Promise<{
   registration: RegistrationRecord;
   ihsan: IhsanRecord;
   isNowFull: boolean;
-} {
+}> {
   const fullName = fullNameRaw.replace(/\s+/g, ' ').trim();
   if (fullName.length < 3) {
     throw new RegistrationError('INVALID', 'يرجى كتابة الاسم الكامل بشكل واضح.');
@@ -554,251 +716,191 @@ export function registerVolunteerAtomic(
     );
   }
 
-  const db = getDb();
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const ihsanRow = db.prepare('SELECT * FROM ihsans WHERE id = ?').get(ihsanId) as
-      | Record<string, unknown>
-      | undefined;
-
-    if (!ihsanRow) {
+  return mutateState((state) => {
+    const ihsan = state.ihsans.find((i) => i.id === ihsanId);
+    if (!ihsan) {
       throw new RegistrationError('NOT_FOUND', 'الإحسان غير موجود.');
     }
 
-    if (String(ihsanRow.status) !== 'open' || Number(ihsanRow.manual_closed) === 1) {
+    if (ihsan.status !== 'open' || ihsan.manual_closed === 1) {
       throw new RegistrationError(
         'CLOSED',
         'عذراً، انتهى التسجيل لهذا الإحسان. نراكم في الإحسان القادم بإذن الله.'
       );
     }
 
-    const dupRow = db
-      .prepare(
-        'SELECT id FROM registrations WHERE ihsan_id = ? AND phone_normalized = ?'
-      )
-      .get(ihsanId, phoneCheck.normalized) as { id: number } | undefined;
-
-    if (dupRow) {
+    const dup = state.registrations.some(
+      (r) =>
+        r.ihsan_id === ihsanId && r.phone_normalized === phoneCheck.normalized
+    );
+    if (dup) {
       throw new RegistrationError(
         'DUPLICATE',
         'تم تقديم طلب بهذا الرقم مسبقاً لهذا الإحسان؛ سنتواصل مع المقبولين عبر الواتساب.'
       );
     }
 
-    const countRow = db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM registrations WHERE ihsan_id = ? AND status IN ('pending', 'approved')`
-      )
-      .get(ihsanId) as { cnt: number };
+    const activeCount = state.registrations.filter(
+      (r) =>
+        r.ihsan_id === ihsanId &&
+        (r.status === 'pending' || r.status === 'approved')
+    ).length;
 
-    const activeCount = Number(countRow?.cnt ?? 0);
-    const maxVolunteers = Number(ihsanRow.max_volunteers);
-
-    if (activeCount >= maxVolunteers) {
-      db.prepare(
-        `UPDATE ihsans SET status = 'closed', updated_at = datetime('now') WHERE id = ?`
-      ).run(ihsanId);
-      db.exec('COMMIT');
+    if (activeCount >= ihsan.max_volunteers) {
+      ihsan.status = 'closed';
+      ihsan.updated_at = nowSqliteIso();
       throw new RegistrationError(
         'FULL',
         'عذراً، اكتمل العدد المطلوب لهذا الإحسان للتو. سيكون لكم فرصة في الإحسان القادم بإذن الله.'
       );
     }
 
-    const insertRes = db
-      .prepare(
-        `
-        INSERT INTO registrations (ihsan_id, full_name, phone_raw, phone_normalized, status)
-        VALUES (?, ?, ?, ?, 'pending')
-      `
-      )
-      .run(ihsanId, fullName, phoneRaw.trim(), phoneCheck.normalized);
+    const newReg: StoredRegistration = {
+      id: state.nextRegistrationId++,
+      ihsan_id: ihsanId,
+      full_name: fullName,
+      phone_raw: phoneRaw.trim(),
+      phone_normalized: phoneCheck.normalized,
+      status: 'pending',
+      whatsapp_sent_at: null,
+      admin_note: null,
+      created_at: nowSqliteIso(),
+    };
+
+    state.registrations.push(newReg);
 
     const newActiveCount = activeCount + 1;
-    const isNowFull = newActiveCount >= maxVolunteers;
-
+    const isNowFull = newActiveCount >= ihsan.max_volunteers;
     if (isNowFull) {
-      db.prepare(
-        `UPDATE ihsans SET status = 'closed', updated_at = datetime('now') WHERE id = ?`
-      ).run(ihsanId);
+      ihsan.status = 'closed';
+      ihsan.updated_at = nowSqliteIso();
     }
-
-    const regRow = db
-      .prepare('SELECT * FROM registrations WHERE id = ?')
-      .get(Number(insertRes.lastInsertRowid)) as Record<string, unknown>;
-
-    db.exec('COMMIT');
-
-    const plainReg = toPlain<Record<string, unknown>>(regRow);
-    const registration: RegistrationRecord = {
-      id: Number(plainReg.id),
-      ihsan_id: Number(plainReg.ihsan_id),
-      full_name: String(plainReg.full_name),
-      phone_raw: String(plainReg.phone_raw),
-      phone_normalized: String(plainReg.phone_normalized),
-      status: String(plainReg.status) as RegistrationStatus,
-      whatsapp_sent_at: plainReg.whatsapp_sent_at
-        ? String(plainReg.whatsapp_sent_at)
-        : null,
-      admin_note: plainReg.admin_note ? String(plainReg.admin_note) : null,
-      created_at: String(plainReg.created_at),
-    };
 
     return {
-      registration,
-      ihsan: getIhsanById(ihsanId)!,
-      isNowFull,
+      result: {
+        registration: { ...newReg },
+        ihsan: attachStats(ihsan, state.registrations),
+        isNowFull,
+      },
     };
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // already committed or rolled back
-    }
-    throw err;
-  }
+  });
 }
 
-export function addManualRegistration(
+export async function addManualRegistration(
   ihsanId: number,
   fullNameRaw: string,
   phoneRaw: string,
   status: RegistrationStatus = 'approved'
-): RegistrationRecord {
+): Promise<RegistrationRecord> {
   const fullName = fullNameRaw.replace(/\s+/g, ' ').trim();
   if (fullName.length < 2) {
     throw new RegistrationError('INVALID', 'يرجى كتابة الاسم.');
   }
   const phoneCheck = normalizePhone(phoneRaw);
   if (!phoneCheck.valid) {
-    throw new RegistrationError('INVALID', phoneCheck.error || 'رقم الهاتف غير صالح.');
-  }
-  const ihsan = getIhsanById(ihsanId);
-  if (!ihsan) {
-    throw new RegistrationError('NOT_FOUND', 'الإحسان غير موجود.');
-  }
-
-  const db = getDb();
-  const dup = db
-    .prepare('SELECT id FROM registrations WHERE ihsan_id = ? AND phone_normalized = ?')
-    .get(ihsanId, phoneCheck.normalized);
-  if (dup) {
-    throw new RegistrationError('DUPLICATE', 'هذا الرقم مسجل مسبقاً في هذا الإحسان.');
+    throw new RegistrationError(
+      'INVALID',
+      phoneCheck.error || 'رقم الهاتف غير صالح.'
+    );
   }
 
-  const res = db
-    .prepare(
-      `INSERT INTO registrations (ihsan_id, full_name, phone_raw, phone_normalized, status) VALUES (?, ?, ?, ?, ?)`
-    )
-    .run(ihsanId, fullName, phoneRaw.trim(), phoneCheck.normalized, status);
+  return mutateState((state) => {
+    const ihsan = state.ihsans.find((i) => i.id === ihsanId);
+    if (!ihsan) {
+      throw new RegistrationError('NOT_FOUND', 'الإحسان غير موجود.');
+    }
 
-  const row = db
-    .prepare('SELECT * FROM registrations WHERE id = ?')
-    .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
-  const p = toPlain<Record<string, unknown>>(row);
-  return {
-    id: Number(p.id),
-    ihsan_id: Number(p.ihsan_id),
-    full_name: String(p.full_name),
-    phone_raw: String(p.phone_raw),
-    phone_normalized: String(p.phone_normalized),
-    status: String(p.status) as RegistrationStatus,
-    whatsapp_sent_at: p.whatsapp_sent_at ? String(p.whatsapp_sent_at) : null,
-    admin_note: p.admin_note ? String(p.admin_note) : null,
-    created_at: String(p.created_at),
-  };
+    const dup = state.registrations.some(
+      (r) =>
+        r.ihsan_id === ihsanId && r.phone_normalized === phoneCheck.normalized
+    );
+    if (dup) {
+      throw new RegistrationError(
+        'DUPLICATE',
+        'هذا الرقم مسجل مسبقاً في هذا الإحسان.'
+      );
+    }
+
+    const newReg: StoredRegistration = {
+      id: state.nextRegistrationId++,
+      ihsan_id: ihsanId,
+      full_name: fullName,
+      phone_raw: phoneRaw.trim(),
+      phone_normalized: phoneCheck.normalized,
+      status,
+      whatsapp_sent_at: null,
+      admin_note: null,
+      created_at: nowSqliteIso(),
+    };
+
+    state.registrations.push(newReg);
+    return { result: { ...newReg } };
+  });
 }
 
-export function updateRegistration(
+function reevaluateIhsanCapacity(
+  ihsan: StoredIhsan,
+  registrations: StoredRegistration[]
+): void {
+  if (ihsan.manual_closed !== 0) return;
+  const stats = attachStats(ihsan, registrations);
+  if (ihsan.status === 'closed' && stats.active_count < ihsan.max_volunteers) {
+    ihsan.status = 'open';
+    ihsan.updated_at = nowSqliteIso();
+  } else if (
+    ihsan.status === 'open' &&
+    stats.active_count >= ihsan.max_volunteers
+  ) {
+    ihsan.status = 'closed';
+    ihsan.updated_at = nowSqliteIso();
+  }
+}
+
+export async function updateRegistration(
   id: number,
   input: {
     status?: RegistrationStatus;
     markWhatsappSent?: boolean;
     admin_note?: string | null;
   }
-): RegistrationRecord | null {
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT * FROM registrations WHERE id = ?')
-    .get(id) as Record<string, unknown> | undefined;
-  if (!existing) return null;
+): Promise<RegistrationRecord | null> {
+  return mutateState((state) => {
+    const existing = state.registrations.find((r) => r.id === id);
+    if (!existing) {
+      return { result: null, persist: false };
+    }
 
-  const nextStatus = input.status ?? (String(existing.status) as RegistrationStatus);
-  const nextWhatsappSent = input.markWhatsappSent
-    ? new Date().toISOString()
-    : existing.whatsapp_sent_at
-    ? String(existing.whatsapp_sent_at)
-    : null;
-  const nextNote =
-    input.admin_note !== undefined
-      ? input.admin_note
-      : existing.admin_note
-      ? String(existing.admin_note)
-      : null;
+    if (input.status !== undefined) {
+      existing.status = input.status;
+    }
+    if (input.markWhatsappSent) {
+      existing.whatsapp_sent_at = new Date().toISOString();
+    }
+    if (input.admin_note !== undefined) {
+      existing.admin_note = input.admin_note;
+    }
 
-  db.prepare(
-    `UPDATE registrations SET status = ?, whatsapp_sent_at = ?, admin_note = ? WHERE id = ?`
-  ).run(nextStatus, nextWhatsappSent, nextNote, id);
+    const ihsan = state.ihsans.find((i) => i.id === existing.ihsan_id);
+    if (ihsan) {
+      reevaluateIhsanCapacity(ihsan, state.registrations);
+    }
 
-  // Re-evaluate automatic reopen if someone was rejected from a non-manually-closed Ihsan
-  const ihsanId = Number(existing.ihsan_id);
-  const ihsan = getIhsanById(ihsanId);
-  if (
-    ihsan &&
-    ihsan.manual_closed === 0 &&
-    ihsan.status === 'closed' &&
-    ihsan.active_count < ihsan.max_volunteers
-  ) {
-    db.prepare(
-      `UPDATE ihsans SET status = 'open', updated_at = datetime('now') WHERE id = ?`
-    ).run(ihsanId);
-  } else if (
-    ihsan &&
-    ihsan.manual_closed === 0 &&
-    ihsan.status === 'open' &&
-    ihsan.active_count >= ihsan.max_volunteers
-  ) {
-    db.prepare(
-      `UPDATE ihsans SET status = 'closed', updated_at = datetime('now') WHERE id = ?`
-    ).run(ihsanId);
-  }
-
-  const updated = db
-    .prepare('SELECT * FROM registrations WHERE id = ?')
-    .get(id) as Record<string, unknown>;
-  const p = toPlain<Record<string, unknown>>(updated);
-  return {
-    id: Number(p.id),
-    ihsan_id: Number(p.ihsan_id),
-    full_name: String(p.full_name),
-    phone_raw: String(p.phone_raw),
-    phone_normalized: String(p.phone_normalized),
-    status: String(p.status) as RegistrationStatus,
-    whatsapp_sent_at: p.whatsapp_sent_at ? String(p.whatsapp_sent_at) : null,
-    admin_note: p.admin_note ? String(p.admin_note) : null,
-    created_at: String(p.created_at),
-  };
+    return { result: { ...existing } };
+  });
 }
 
-export function deleteRegistration(id: number): boolean {
-  const db = getDb();
-  const existing = db
-    .prepare('SELECT ihsan_id FROM registrations WHERE id = ?')
-    .get(id) as { ihsan_id: number } | undefined;
-  if (!existing) return false;
+export async function deleteRegistration(id: number): Promise<boolean> {
+  return mutateState((state) => {
+    const existing = state.registrations.find((r) => r.id === id);
+    if (!existing) {
+      return { result: false, persist: false };
+    }
 
-  const res = db.prepare('DELETE FROM registrations WHERE id = ?').run(id);
-  const ihsan = getIhsanById(Number(existing.ihsan_id));
-  if (
-    ihsan &&
-    ihsan.manual_closed === 0 &&
-    ihsan.status === 'closed' &&
-    ihsan.active_count < ihsan.max_volunteers
-  ) {
-    db.prepare(
-      `UPDATE ihsans SET status = 'open', updated_at = datetime('now') WHERE id = ?`
-    ).run(ihsan.id);
-  }
-
-  return Number(res.changes) > 0;
+    state.registrations = state.registrations.filter((r) => r.id !== id);
+    const ihsan = state.ihsans.find((i) => i.id === existing.ihsan_id);
+    if (ihsan) {
+      reevaluateIhsanCapacity(ihsan, state.registrations);
+    }
+    return { result: true };
+  });
 }

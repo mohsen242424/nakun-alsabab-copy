@@ -25,7 +25,7 @@ export async function GET(
   }
 
   const { id } = await context.params;
-  const data = getIhsanWithRegistrations(Number(id));
+  const data = await getIhsanWithRegistrations(Number(id));
   if (!data) {
     return NextResponse.json({ error: 'الإحسان غير موجود.' }, { status: 404 });
   }

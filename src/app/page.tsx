@@ -22,8 +22,8 @@ const RIBBON_PHRASES = [
   'وللخيرات اللهم استعملنا',
 ];
 
-export default function HomePage() {
-  const overview = getPublicOverview();
+export default async function HomePage() {
+  const overview = await getPublicOverview();
   const primaryIhsan = overview.openOrLatestIhsans[0] ?? null;
   const isOpen =
     Boolean(primaryIhsan) &&

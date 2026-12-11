@@ -31,7 +31,7 @@ export async function PATCH(
       ? (body.status as RegistrationStatus)
       : undefined;
 
-  const updated = updateRegistration(regId, {
+  const updated = await updateRegistration(regId, {
     status,
     markWhatsappSent: body?.markWhatsappSent === true,
     admin_note:
@@ -56,7 +56,7 @@ export async function DELETE(
     return NextResponse.json({ error: 'غير مصرح.' }, { status: 401 });
   }
   const { id } = await context.params;
-  const ok = deleteRegistration(Number(id));
+  const ok = await deleteRegistration(Number(id));
   if (!ok) {
     return NextResponse.json({ error: 'الطلب غير موجود.' }, { status: 404 });
   }

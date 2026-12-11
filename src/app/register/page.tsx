@@ -7,8 +7,8 @@ import { IhsanDispatchCard } from '@/components/IhsanDispatchCard';
 
 export const dynamic = 'force-dynamic';
 
-export default function RegisterPage() {
-  const overview = getPublicOverview();
+export default async function RegisterPage() {
+  const overview = await getPublicOverview();
   const primaryIhsan = overview.openOrLatestIhsans[0] ?? null;
 
   return (

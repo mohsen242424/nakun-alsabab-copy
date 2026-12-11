@@ -14,14 +14,14 @@ export async function POST(request: Request) {
     } | null;
     const password = typeof body?.password === 'string' ? body.password : '';
 
-    if (!verifyPassword(password)) {
+    if (!(await verifyPassword(password))) {
       return NextResponse.json(
         { error: 'كلمة المرور غير صحيحة.' },
         { status: 401 }
       );
     }
 
-    const token = createSessionToken();
+    const token = await createSessionToken();
     const res = NextResponse.json({ ok: true });
     res.cookies.set(ADMIN_COOKIE_NAME, token, {
       httpOnly: true,

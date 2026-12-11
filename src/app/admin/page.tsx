@@ -15,9 +15,9 @@ export default async function AdminPage() {
     return <AdminLogin />;
   }
 
-  const ihsans = listAllIhsansWithStats();
-  const settings = getSettings();
-  const overview = getPublicOverview();
+  const ihsans = await listAllIhsansWithStats();
+  const settings = await getSettings();
+  const overview = await getPublicOverview();
 
   return (
     <AdminDashboard
