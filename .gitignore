@@ -1,0 +1,9 @@
+node_modules/
+.next/
+out/
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+.env
+.env.local
+.DS_Store
